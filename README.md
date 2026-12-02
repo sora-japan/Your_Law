@@ -20,7 +20,7 @@
 
 **READMEの見どころ**
 
-| 見たいもの | 行き先 |
+| 知りたいこと | 読むところ |
 |---|---|
 | 何を作ったか | [アーキテクチャ](#アーキテクチャ) / [技術スタック](#技術スタック) |
 | 一番の発見 | [現在の構成で判定し直した](#現在の構成で判定し直した) |
@@ -798,40 +798,22 @@ XMLを開いて現行版を選び、チャンクに切るまでが `src/ingestio
 | 統合 | 自前実装（RRF） | スコアの単位が違うため順位で統合する |
 | ベクトルDB | Chroma（ローカル） | 外部送信なしで完結。HNSW / cosine |
 | 生成 | `Qwen/Qwen3-8B`（bf16 / 思考モードOFF） | **量子化せずに載る大きさ**で選んだ。27Bクラスは bf16 なら54GBになり載らない |
-| 実行環境 | Apple Silicon M4 Max / 36GB | — |
+| 実行環境 | Apple Silicon M4 Max / 36GB、Python 3.12.13 | — |
 | データ | e-Gov 法令XML 全件 | 一次情報。法令名・条番号・施行日が構造化されている |
 
 ---
 
 ## 動かし方
 
-### 動作環境
+### 用意する
 
-測定はすべてこの環境で行っている。
-
-| | |
-|---|---|
-| チップ | Apple M4 Max |
-| メモリ | 36GB（ユニファイドメモリ） |
-| アクセラレータ | MPS（Metal Performance Shaders） |
-| OS | macOS 15.7.5 |
-| Python | 3.12.13 |
-| 重みの型 | bfloat16 |
-
-**CUDA は使っていない。** NVIDIA GPU 前提のモデルやライブラリは採用できない
-（[ADR-0041](docs/adr/0041-embedding-model.md)）。
-生成LLM・埋め込み・リランカーの3つを同時に載せるため、
-**より小さいメモリで動くかは確認していない。**
-
-### セットアップ
 ```bash
-cd backend
-python -m venv .venv
+git clone https://github.com/sora-japan/Your_Law.git
+cd Your_Law/backend
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
-
-### 法令データの用意
 
 e-Gov 法令検索の**全法令データ一括ダウンロード**から XML 一式を取得し、
 `backend/data/all_xml/` に展開する（[ADR-0001](docs/adr/0001-bulk-download.md)）。
@@ -847,37 +829,63 @@ APIで1件ずつ取得する方法も検討したが、全件を扱うため一�
 9月11日時点で公布済みのものは基準日で拾える。
 ただし**9月12日以降に公布された改正は、このコーパスに入っていない。**
 
-### 評価用インデックスの構築
+**一括ダウンロードは更新され続けているので、いま取得するとチャンク数が変わる。**
+チャンク数はコレクション名に入るため、下のコマンドをそのまま貼っても動かなくなる。
+そのときは `config.COLLECTION_NAME` を、構築時に出た名前に書き換える。
+
+### 画面を動かすまで
+
+評価用インデックスを作る。90万チャンクのうち、`subset_law_ids.json` に
+固定した法令IDのチャンク 6.5万件だけを投入する（[規模](#規模)）。
+評価セットの gold に出てくる法令は、このリストとは別に必ず入る。
+初回はXMLの読み取りとチャンク生成が別途かかる。
 
 ```bash
 python -m evaluation.build_eval_index --save
 ```
 
-6.5万チャンクを投入する。初回はXMLの読み取りとチャンク生成が別途かかる。
+`--save` を付けると `backend/chroma/` に残る。
+**付けないとインメモリで、プロセスが終わると消える。**
 
-### 構築したコレクションの検品
+**同じ名前のコレクションがすでにあると落ちる。**
+作り直すときは、同じ名前のコレクションを消してから
+`python -m evaluation.build_eval_index --save` をもう一度実行する。
+
+構築したコレクションを検品する。
 
 ```bash
 python -m evaluation.check_collection ruri-v3-310m_500_20261013_64593_prefixed_v2
 ```
 
-設定に依存しない3つの性質だけを見る（距離のNaN / 異なる質問が同じ結果を返さないか /
-必須法令の存在）。順位やRecallは使わない。
-**閾値を変えると順位は変わるので、順位を合否にすると「壊れた」と「設定を変えた」が
-区別できなくなる**（[ADR-0048](docs/adr/0048-corpus-persistence.md)）。
+設定に依存しない3つの性質だけを見る（距離のNaN / 異なる質問が同じ結果を返さないか / 必須法令の存在）。
 
-### 検索の評価
+画面を起動する。
+
+```bash
+python app.py
+```
+
+`config.COLLECTION_NAME` のコレクションを読み込んでから `http://localhost:26302`
+で開く。**起動した時点でモデルの読み込みが始まり、数十秒かかる。**
+既定値は上で作るコレクション名と一致しているので、書き換えずに動く。
+
+### 測定を再現する
+
+ここから先は測定の再現で、画面を動かすだけなら不要である。
+
+**検索の評価。**
 
 ```bash
 python -m evaluation.rag.evaluate_retrieval ruri-v3-310m_500_20261013_64593_prefixed_v2 --method hybrid-rerank
 ```
 
 `--method` は `vector` / `bm25` / `hybrid` / `vector-rerank` / `hybrid-rerank`。
+結果は `evaluation/results/retrieval_<コレクション名>_<方式>_<日時>.jsonl` に書き出される。
 
 `hybrid-rerank` で45問が約2分（1問あたり検索 45.3ms ＋ リランク 2.1秒）。
 `vector` と `bm25` は1問あたり数十ミリ秒なので、モデルの読み込み時間が大半を占める。
 
-### 保存済み結果から時間と指標を集計（件数を指定）
+**保存済み結果から、件数を指定して集計する。**
 
 ```bash
 python -m evaluation.compare_retrieval --k 5 \
@@ -888,24 +896,38 @@ python -m evaluation.compare_retrieval --k 5 \
 保存済みの順位から計算するので、測り直さずに別の件数で見られる。
 既定値は `config.GENERATION_K`。
 
-### 生成の評価
+**このコマンドはコレクションを引かない。** 指定したファイルを読むだけなので、
+リポジトリに入っている測定結果をそのまま集計できる。
+
+**グロブに日付が入っていないため、自分で測り直すと過去の結果と混ざる。**
+自分の分だけを見るときは日付まで指定する。混ざったかどうかは出力の
+`question_num` で分かる（1回分なら条文型40・状況型5、2回分で80・10）。
+
+**生成の評価。**
 
 ```bash
-python -m evaluation.evaluate_generation   # USE_RAG = True / False で切り替え
+python -m evaluation.evaluate_generation          # RAGなし
+python -m evaluation.evaluate_generation --rag    # RAGあり
 ```
 
-50問で約21分（`generation_rag_hybrid-rerank_5_ruri-v3-310m_500_20261013_64593_prefixed_v2_20261126-181738.jsonl`
-の `latency` の合計 1,255.7秒）。1問ごとの計測値の合計なので、
-**モデルの読み込み時間は含まない。**
+**`--rag` を付けないと、検索結果をLLMに渡さない。**
 
-### 画面を起動する
+```
+RAGなし   50問で約33分（スクリプトが出す「LLMの時間の合計」1,992.6秒）
+RAGあり   50問で約21分（jsonl の latency の合計 1,255.7秒。検索の時間を含む）
+```
+
+`--collection` / `--method` / `--generation-k` で構成を変えられる。既定は
+`config` の値（`hybrid-rerank` / 5件）。
+**ADR-0057 で比べた2構成は、この2本である。**
 
 ```bash
-python app.py
+python -m evaluation.evaluate_generation --rag --method vector --generation-k 10
+python -m evaluation.evaluate_generation --rag --method hybrid-rerank --generation-k 5
 ```
 
-`config.COLLECTION_NAME` のコレクションを読み込んでから `http://localhost:26302`
-で開く。**起動した時点でモデルの読み込みが始まり、数十秒かかる。**
+`--rag` を付けると、生成の評価と同時に条文型・状況型それぞれの
+`Hit` / `MRR` / `Recall` も出る。
 
 ---
 
@@ -922,7 +944,7 @@ Your_Law/
     ├── app.py                         Gradio の画面
     ├── chroma/                        Chroma の永続化先
     ├── requirements.txt
-    ├── build_index.py                 全件インデックスの構築
+    ├── build_index.py                 インデックス構築の本体。build_eval_index から呼ばれる
     ├── data/all_xml/                  e-Gov 法令XML
     ├── src/
     │   ├── config.py                  定数。基準日・モデル名・閾値・k
